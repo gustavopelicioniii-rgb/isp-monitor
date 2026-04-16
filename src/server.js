@@ -1,9 +1,11 @@
 require('dotenv').config();
 const express = require('express');
+const cron = require('node-cron');
 const { loadClients, findClientByIdentifier, addClient, updateClientStatus, getClientByPhone } = require('./database');
 const { sendWhatsAppMessage, sendBulkWhatsAppMessage } = require('./whatsapp');
 const { identifyClient, parseWebhookData } = require('./identifier');
 const logger = require('./logger');
+const { postOutageSurvey, speedMonitor, renewalReminder } = require('./automations');
 
 const app = express();
 app.use(express.json());
@@ -255,6 +257,11 @@ Equipe de Suporte`;
   } catch (error) {
     logger.error('Erro ao enviar mensagem de restabelecimento', { error: error.message, client: client.name });
   }
+
+  // Disparar survey pós-outage (Automation 1)
+  setTimeout(() => {
+    postOutageSurvey.onNetworkUp(client, details);
+  }, 30 * 60 * 1000); // 30 minutos após restabelecimento
 }
 
 async function handleNetworkSlow(client, details, equipment) {
@@ -276,6 +283,155 @@ Obrigado pela compreensão!`;
 }
 
 // ============================================
+// AUTOMATION 2: Speed Test Webhook
+// ============================================
+app.post('/webhook/speed-test', async (req, res) => {
+  try {
+    const { ip, mac, serial, speed_mbps, latency_ms, client_id } = req.body;
+    
+    let client = null;
+    if (client_id) {
+      client = loadClients().find(c => c.id === client_id);
+    }
+    if (!client && ip) {
+      client = findClientByIdentifier(ip, 'ip');
+    }
+    if (!client && mac) {
+      client = findClientByIdentifier(mac, 'mac');
+    }
+    if (!client && serial) {
+      client = findClientByIdentifier(serial, 'serial');
+    }
+    
+    if (!client) {
+      return res.status(404).json({ error: 'Cliente não encontrado' });
+    }
+    
+    // Registrar medição e verificar alertas
+    await speedMonitor.recordSpeedTest(client.id, speed_mbps, latency_ms);
+    
+    logger.info('Speed test registrado', { client: client.name, speed: speed_mbps });
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro no speed test webhook', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 1: Survey Response Webhook
+// ============================================
+app.post('/webhook/survey-response', async (req, res) => {
+  try {
+    const { phone, rating, message } = req.body;
+    
+    // rating: 1-5 (nota do survey)
+    if (!phone || !rating) {
+      return res.status(400).json({ error: 'Telefone e rating são obrigatórios' });
+    }
+    
+    // Buscar cliente pelo telefone
+    const client = loadClients().find(c => 
+      c.phone === phone || 
+      c.phone.replace(/\D/g, '') === phone.replace(/\D/g, '')
+    );
+    
+    if (!client) {
+      return res.status(404).json({ error: 'Cliente não encontrado' });
+    }
+    
+    // Processar resposta do survey
+    await postOutageSurvey.processSurveyResponse(client.id, parseInt(rating));
+    
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro no survey response', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 3: Renewal Reminders
+// ============================================
+app.get('/api/renewals/check', async (req, res) => {
+  try {
+    const days = parseInt(req.query.days) || 30;
+    const renewals = await renewalReminder.checkUpcomingRenewals(days);
+    res.json({ renewals });
+  } catch (error) {
+    logger.error('Erro ao verificar renewals', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+app.post('/api/renewals/send-reminders', async (req, res) => {
+  try {
+    const days = parseInt(req.query.days) || 30;
+    const renewals = await renewalReminder.checkUpcomingRenewals(days);
+    
+    let sent = 0;
+    for (const { client, daysUntil } of renewals) {
+      await renewalReminder.sendRenewalReminder(client, daysUntil);
+      sent++;
+    }
+    
+    res.json({ success: true, sent });
+  } catch (error) {
+    logger.error('Erro ao enviar reminders', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION: Support Follow-up
+// ============================================
+app.post('/api/followup', async (req, res) => {
+  try {
+    const { ticket_id, client_phone, action } = req.body;
+    
+    if (!ticket_id || !client_phone) {
+      return res.status(400).json({ error: 'ticket_id e client_phone são obrigatórios' });
+    }
+    
+    const client = loadClients().find(c => 
+      c.phone.includes(client_phone) || 
+      client_phone.includes(c.phone.replace(/\D/g, ''))
+    );
+    
+    if (!client) {
+      return res.status(404).json({ error: 'Cliente não encontrado' });
+    }
+    
+    const { supportFollowUp } = require('./automations');
+    await supportFollowUp.sendFollowUp(client, ticket_id);
+    
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro no follow-up', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// CRON JOBS PARA AUTOMATIONS
+// ============================================
+// Verificar renovações todo dia às 9h
+cron.schedule('0 9 * * *', async () => {
+  logger.info('Executando check de renovações...');
+  try {
+    const renewals = await renewalReminder.checkUpcomingRenewals(30);
+    for (const { client, daysUntil } of renewals) {
+      await renewalReminder.sendRenewalReminder(client, daysUntil);
+    }
+    logger.info(`Renovações: ${renewals.length} clientes notificados`);
+  } catch (error) {
+    logger.error('Erro no cron de renovações', { error: error.message });
+  }
+});
+
+logger.info('⏰ Cron jobs configurados');
+
+// ============================================
 // INICIAR SERVIDOR
 // ============================================
 const PORT = process.env.PORT || 3000;
@@ -286,8 +442,14 @@ app.listen(PORT, () => {
   logger.info(`   POST /webhook/olt - OLT genérico`);
   logger.info(`   POST /webhook/simple - Formato simples (ip/mac/serial)`);
   logger.info(`   POST /webhook/mikrotik - MikroTik específico`);
+  logger.info(`   POST /webhook/speed-test - Teste de velocidade`);
+  logger.info(`   POST /webhook/survey-response - Resposta de pesquisa`);
+  logger.info(`📋 API:`);
   logger.info(`   POST /api/clients - Adicionar cliente`);
   logger.info(`   GET  /api/clients - Listar clientes`);
+  logger.info(`   GET  /api/renewals/check - Verificar renovações`);
+  logger.info(`   POST /api/renewals/send-reminders - Enviar lembretes`);
+  logger.info(`   POST /api/followup - Follow-up de suporte`);
 });
 
 module.exports = app;
