@@ -29,6 +29,8 @@ function initializeDb() {
       onu_id TEXT,
       address TEXT,
       plan TEXT,
+      birthdate TEXT,
+      contract_end_date TEXT,
       status TEXT DEFAULT 'up',
       last_down TEXT,
       last_up TEXT,
@@ -111,22 +113,22 @@ function getClientByPhone(phone) {
   return stmt.get(`%${cleanPhone}%`);
 }
 
-function addClient({ name, phone, ip, mac, serial, onu_id, address, plan }) {
+function addClient({ name, phone, ip, mac, serial, onu_id, address, plan, birthdate, contract_end_date }) {
   const database = getDb();
   
   // Limpar phone
   const cleanPhone = phone.replace(/\D/g, '');
   
   const stmt = database.prepare(`
-    INSERT INTO clients (name, phone, ip, mac, serial, onu_id, address, plan)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO clients (name, phone, ip, mac, serial, onu_id, address, plan, birthdate, contract_end_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   
-  const result = stmt.run(name, cleanPhone, ip || null, mac || null, serial || null, onu_id || null, address || null, plan || null);
+  const result = stmt.run(name, cleanPhone, ip || null, mac || null, serial || null, onu_id || null, address || null, plan || null, birthdate || null, contract_end_date || null);
   
   logger.info('Cliente inserido no banco', { id: result.lastInsertRowid, name });
   
-  return { id: result.lastInsertRowid, ...{ name, phone: cleanPhone, ip, mac, serial, onu_id, address, plan } };
+  return { id: result.lastInsertRowid, ...{ name, phone: cleanPhone, ip, mac, serial, onu_id, address, plan, birthdate, contract_end_date } };
 }
 
 function updateClientStatus(clientId, status) {

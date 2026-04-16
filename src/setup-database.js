@@ -33,6 +33,8 @@ async function setupDatabase() {
       onu_id TEXT,
       address TEXT,
       plan TEXT,
+      birthdate TEXT,
+      contract_end_date TEXT,
       status TEXT DEFAULT 'up',
       last_down TEXT,
       last_up TEXT,

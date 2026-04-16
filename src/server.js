@@ -6,6 +6,7 @@ const { sendWhatsAppMessage, sendBulkWhatsAppMessage } = require('./whatsapp');
 const { identifyClient, parseWebhookData } = require('./identifier');
 const logger = require('./logger');
 const { postOutageSurvey, speedMonitor, renewalReminder } = require('./automations');
+const { paymentFailureAlert, loyaltyMessages, monthlyQualityReport, proactiveUpsell, competitorAlert } = require('./automations-extra');
 
 const app = express();
 app.use(express.json());
@@ -413,6 +414,132 @@ app.post('/api/followup', async (req, res) => {
 });
 
 // ============================================
+// AUTOMATION 6: Payment Webhook
+// ============================================
+app.post('/webhook/payment', async (req, res) => {
+  try {
+    const { phone, status, amount, due_date, payment_method, failure_reason } = req.body;
+    
+    if (!phone || !status) {
+      return res.status(400).json({ error: 'Telefone e status são obrigatórios' });
+    }
+    
+    const client = loadClients().find(c => 
+      c.phone.includes(phone) || phone.includes(c.phone.replace(/\D/g, ''))
+    );
+    
+    if (!client) {
+      return res.status(404).json({ error: 'Cliente não encontrado' });
+    }
+    
+    const paymentData = { amount, due_date, payment_method, failure_reason };
+    
+    if (status === 'failed') {
+      await paymentFailureAlert.onPaymentFailed(client, paymentData);
+    } else if (status === 'success') {
+      await paymentFailureAlert.onPaymentReceived(client, paymentData);
+    }
+    
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro no payment webhook', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 7: Birthday/Anniversary Trigger
+// ============================================
+app.get('/api/loyalty/check-birthdays', async (req, res) => {
+  try {
+    const count = await loyaltyMessages.checkBirthdays();
+    res.json({ success: true, birthdayMessagesSent: count });
+  } catch (error) {
+    logger.error('Erro ao verificar birthdays', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+app.get('/api/loyalty/check-anniversaries', async (req, res) => {
+  try {
+    await loyaltyMessages.checkCustomerAnniversary();
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro ao verificar anniversaries', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 8: Monthly Report Trigger
+// ============================================
+app.get('/api/reports/monthly', async (req, res) => {
+  try {
+    const sent = await monthlyQualityReport.generateMonthlyReports();
+    res.json({ success: true, reportsSent: sent });
+  } catch (error) {
+    logger.error('Erro ao gerar relatórios', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 9: Upsell
+// ============================================
+app.get('/api/upsell/analyze', async (req, res) => {
+  try {
+    const candidates = await proactiveUpsell.analyzeClientsForUpsell();
+    res.json({ success: true, candidates });
+  } catch (error) {
+    logger.error('Erro ao analisar upsell', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+app.post('/api/upsell/send', async (req, res) => {
+  try {
+    const { client_id } = req.body;
+    
+    if (client_id) {
+      // Enviar pra cliente específico
+      const client = loadClients().find(c => c.id === client_id);
+      if (!client) {
+        return res.status(404).json({ error: 'Cliente não encontrado' });
+      }
+      const analysis = await proactiveUpsell.analyzeClient(client);
+      await proactiveUpsell.sendUpsellOffer(client, analysis);
+      res.json({ success: true });
+    } else {
+      // Enviar pra todos os candidatos
+      const result = await proactiveUpsell.sendBulkUpsell();
+      res.json({ success: true, ...result });
+    }
+  } catch (error) {
+    logger.error('Erro ao enviar upsell', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
+// AUTOMATION 10: Competitor Alert Webhook
+// ============================================
+app.post('/webhook/social-mention', async (req, res) => {
+  try {
+    const { phone, source, mention } = req.body;
+    
+    if (!phone || !source) {
+      return res.status(400).json({ error: 'Telefone e source são obrigatórios' });
+    }
+    
+    await competitorAlert.onSocialMention(phone, source, mention);
+    res.json({ success: true });
+  } catch (error) {
+    logger.error('Erro no social mention webhook', { error: error.message });
+    res.status(500).json({ error: 'Erro interno' });
+  }
+});
+
+// ============================================
 // CRON JOBS PARA AUTOMATIONS
 // ============================================
 // Verificar renovações todo dia às 9h
@@ -426,6 +553,38 @@ cron.schedule('0 9 * * *', async () => {
     logger.info(`Renovações: ${renewals.length} clientes notificados`);
   } catch (error) {
     logger.error('Erro no cron de renovações', { error: error.message });
+  }
+});
+
+// Verificar aniversários todo dia às 8h
+cron.schedule('0 8 * * *', async () => {
+  logger.info('Executando check de aniversários...');
+  try {
+    const count = await loyaltyMessages.checkBirthdays();
+    logger.info(`Aniversários: ${count} mensagens enviadas`);
+  } catch (error) {
+    logger.error('Erro no cron de birthdays', { error: error.message });
+  }
+});
+
+// Verificar anniversary de clientes toda dia às 8:30
+cron.schedule('30 8 * * *', async () => {
+  logger.info('Executando check de anniversaries...');
+  try {
+    await loyaltyMessages.checkCustomerAnniversary();
+  } catch (error) {
+    logger.error('Erro no cron de anniversaries', { error: error.message });
+  }
+});
+
+// Upsell análise toda segunda-feira às 10h
+cron.schedule('0 10 * * 1', async () => {
+  logger.info('Executando análise de upsell...');
+  try {
+    const candidates = await proactiveUpsell.analyzeClientsForUpsell();
+    logger.info(`Upsell: ${candidates.length} candidatos identificados`);
+  } catch (error) {
+    logger.error('Erro no cron de upsell', { error: error.message });
   }
 });
 
@@ -444,12 +603,19 @@ app.listen(PORT, () => {
   logger.info(`   POST /webhook/mikrotik - MikroTik específico`);
   logger.info(`   POST /webhook/speed-test - Teste de velocidade`);
   logger.info(`   POST /webhook/survey-response - Resposta de pesquisa`);
+  logger.info(`   POST /webhook/payment - Pagamento (failed/success)`);
+  logger.info(`   POST /webhook/social-mention - Menção em redes sociais`);
   logger.info(`📋 API:`);
   logger.info(`   POST /api/clients - Adicionar cliente`);
   logger.info(`   GET  /api/clients - Listar clientes`);
   logger.info(`   GET  /api/renewals/check - Verificar renovações`);
   logger.info(`   POST /api/renewals/send-reminders - Enviar lembretes`);
   logger.info(`   POST /api/followup - Follow-up de suporte`);
+  logger.info(`   GET  /api/loyalty/check-birthdays - Verificar birthdays`);
+  logger.info(`   GET  /api/loyalty/check-anniversaries - Verificar anniversaries`);
+  logger.info(`   GET  /api/reports/monthly - Gerar relatórios mensais`);
+  logger.info(`   GET  /api/upsell/analyze - Analisar candidatos a upgrade`);
+  logger.info(`   POST /api/upsell/send - Enviar ofertas de upgrade`);
 });
 
 module.exports = app;
