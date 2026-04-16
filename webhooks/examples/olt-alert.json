@@ -1,0 +1,14 @@
+{
+  "status": "down",
+  "ip": "192.168.1.100",
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "serial": "HWTC-12345678",
+  "onu_id": "ont1g123",
+  "olt_name": "OLT-HW-01",
+  "olt_type": "huawei",
+  "pon_port": "0/1/4",
+  "alarm": "LOS",
+  "rx_power": "-25.5",
+  "tx_power": "3.2",
+  "message": "Queda de sinal detectada"
+}

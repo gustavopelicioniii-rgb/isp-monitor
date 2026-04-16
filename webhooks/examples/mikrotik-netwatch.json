@@ -1,0 +1,9 @@
+{
+  "host": "192.168.1.100",
+  "interface": "ether1",
+  "status": "down",
+  "avail": "down",
+  "since": "2024-01-15 10:30:00",
+  "uptime": "86400",
+  "device_name": "MikroTik-Central"
+}
